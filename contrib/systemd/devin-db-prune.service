@@ -1,0 +1,6 @@
+[Unit]
+Description=Prune old Devin CLI sessions and truncate sessions.db WAL
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/devin-db-prune prune --older-than-days 30 --keep-latest 50 --vacuum
