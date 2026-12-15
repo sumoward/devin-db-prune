@@ -35,3 +35,11 @@ mkdir -p ~/.config/systemd/user
 cp contrib/systemd/devin-db-prune.{service,timer} ~/.config/systemd/user/
 systemctl --user enable --now devin-db-prune.timer
 ```
+
+## Documentation
+
+- [Wiki](https://github.com/sumoward/devin-db-prune/wiki) — project notes and AI lessons learned. In-repo seed pages are under [`wiki/`](wiki/Home.md) until published to the GitHub wiki.
+- [Contributing](CONTRIBUTING.md)
+- [Security](SECURITY.md)
+- [Code of Conduct](CODE_OF_CONDUCT.md)
+- Licence: MIT — see [`LICENSE`](LICENSE).
