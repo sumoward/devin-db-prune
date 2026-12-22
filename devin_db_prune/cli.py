@@ -279,6 +279,180 @@ def prune_sessions(
     )
 
 
+def default_transcripts_dir(db_path: Path | None = None) -> Path:
+    env = os.environ.get("DEVIN_TRANSCRIPTS_DIR")
+    if env:
+        return Path(env).expanduser()
+    base = (db_path or default_db_path()).parent
+    return base / "transcripts"
+
+
+@dataclass
+class SearchHit:
+    source: str
+    session_id: str
+    location: str
+    branch: str | None
+    snippet: str
+
+
+def _extract_strings(obj: object) -> Iterable[str]:
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            yield from _extract_strings(v)
+    elif isinstance(obj, list):
+        for item in obj:
+            yield from _extract_strings(item)
+
+
+def _make_snippet(text: str, query: str, case_sensitive: bool, radius: int = 80) -> str:
+    hay = text if case_sensitive else text.lower()
+    needle = query if case_sensitive else query.lower()
+    idx = hay.find(needle)
+    if idx < 0:
+        return text[: radius * 2].replace("\n", " ")
+    start = max(0, idx - radius)
+    end = min(len(text), idx + len(query) + radius)
+    snippet = text[start:end].replace("\n", " ")
+    if start > 0:
+        snippet = "..." + snippet
+    if end < len(text):
+        snippet = snippet + "..."
+    return snippet
+
+
+def search_transcripts(
+    query: str,
+    transcripts_dir: Path | None = None,
+    db_path: Path | None = None,
+    session_filter: str | None = None,
+    branch_filter: str | None = None,
+    case_sensitive: bool = False,
+    limit: int = 50,
+    source: str = "all",
+    busy_timeout_ms: int = 10000,
+) -> list[SearchHit]:
+    if not query:
+        raise ValueError("Search query must not be empty")
+    if limit <= 0:
+        raise ValueError("--limit must be > 0")
+
+    hits: list[SearchHit] = []
+    needle = query if case_sensitive else query.lower()
+
+    if source in ("all", "transcripts"):
+        tdir = transcripts_dir or default_transcripts_dir(db_path)
+        if tdir.is_dir():
+            files = sorted(
+                (p for p in tdir.iterdir() if p.is_file() and p.suffix in (".json", ".jsonl")),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            for path in files:
+                if len(hits) >= limit:
+                    break
+                sid = path.stem
+                if session_filter and session_filter not in sid:
+                    continue
+                try:
+                    raw = path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                branch: str | None = None
+                texts: list[str] = []
+                if path.suffix == ".jsonl":
+                    for line in raw.splitlines():
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            parsed = json.loads(line)
+                            if branch is None and isinstance(parsed, dict):
+                                b = parsed.get("branch") or parsed.get("git_branch")
+                                if isinstance(b, str) and b:
+                                    branch = b
+                            texts.extend(_extract_strings(parsed))
+                        except json.JSONDecodeError:
+                            texts.append(line)
+                else:
+                    try:
+                        parsed = json.loads(raw)
+                        if isinstance(parsed, dict):
+                            b = parsed.get("branch") or parsed.get("git_branch")
+                            if isinstance(b, str) and b:
+                                branch = b
+                            if isinstance(parsed.get("session_id"), str) and parsed["session_id"]:
+                                sid = parsed["session_id"]
+                        texts.extend(_extract_strings(parsed))
+                    except json.JSONDecodeError:
+                        texts.append(raw)
+                if session_filter and session_filter not in sid:
+                    continue
+                if branch_filter and (not branch or branch_filter.lower() not in branch.lower()):
+                    continue
+                for text in texts:
+                    hay = text if case_sensitive else text.lower()
+                    if needle in hay:
+                        hits.append(
+                            SearchHit(
+                                source="transcript",
+                                session_id=sid,
+                                location=str(path),
+                                branch=branch,
+                                snippet=_make_snippet(text, query, case_sensitive),
+                            )
+                        )
+                        if len(hits) >= limit:
+                            break
+
+    if source in ("all", "db") and len(hits) < limit:
+        db = db_path or default_db_path()
+        if db.exists():
+            conn = _connect(db, busy_timeout_ms=busy_timeout_ms)
+            try:
+                tables = _existing_tables(conn)
+                for table in ("prompt_history", "message_nodes"):
+                    if table not in tables or len(hits) >= limit:
+                        continue
+                    cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]
+                    text_cols = [c for c in cols if c in ("content", "text", "prompt", "body", "message")]
+                    if not text_cols:
+                        continue
+                    sid_col = "session_id" if "session_id" in cols else None
+                    select_cols = ([sid_col] if sid_col else []) + text_cols
+                    rows = conn.execute(f"SELECT {', '.join(select_cols)} FROM {table}").fetchall()
+                    for row in rows:
+                        if len(hits) >= limit:
+                            break
+                        sid = str(row[sid_col]) if sid_col and row[sid_col] is not None else "unknown"
+                        if session_filter and session_filter not in sid:
+                            continue
+                        if branch_filter:
+                            continue
+                        for col in text_cols:
+                            val = row[col]
+                            if not isinstance(val, str):
+                                continue
+                            hay = val if case_sensitive else val.lower()
+                            if needle in hay:
+                                hits.append(
+                                    SearchHit(
+                                        source=f"db:{table}",
+                                        session_id=sid,
+                                        location=f"{db}#{table}.{col}",
+                                        branch=None,
+                                        snippet=_make_snippet(val, query, case_sensitive),
+                                    )
+                                )
+                                break
+            finally:
+                conn.close()
+
+    return hits
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="devin-db-prune",
@@ -298,6 +472,15 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("--hidden-only", action="store_true", help="Only delete sessions marked hidden=1")
     pr.add_argument("--dry-run", action="store_true", help="Report what would be deleted without modifying the DB")
     pr.add_argument("--vacuum", action="store_true", help="Run VACUUM after pruning to shrink sessions.db on disk")
+
+    sr = sub.add_parser("search", help="Search Devin CLI transcripts and sessions.db across sessions")
+    sr.add_argument("query", help="Substring to search for (e.g., command, file path, error text)")
+    sr.add_argument("--transcripts-dir", type=Path, default=None, help="Override transcripts directory")
+    sr.add_argument("--session", default=None, help="Filter by session ID substring")
+    sr.add_argument("--branch", default=None, help="Filter transcript matches by git branch substring")
+    sr.add_argument("--source", choices=("all", "transcripts", "db"), default="all", help="Where to search")
+    sr.add_argument("--case-sensitive", action="store_true", help="Match case sensitively")
+    sr.add_argument("--limit", type=int, default=50, help="Maximum matches to return (default 50)")
     return p
 
 
@@ -346,6 +529,28 @@ def main(argv: list[str] | None = None) -> int:
                     if v:
                         print(f"  {k}: {v} rows")
                 print(f"Total size: {_fmt_bytes(res.before['total_bytes'])} -> {_fmt_bytes(res.after['total_bytes'])} (reclaimed {_fmt_bytes(res.reclaimed_bytes)})")
+            return 0
+
+        if args.command == "search":
+            hits = search_transcripts(
+                args.query,
+                transcripts_dir=args.transcripts_dir,
+                db_path=args.db,
+                session_filter=args.session,
+                branch_filter=args.branch,
+                case_sensitive=args.case_sensitive,
+                limit=args.limit,
+                source=args.source,
+                busy_timeout_ms=args.busy_timeout_ms,
+            )
+            if args.as_json:
+                print(json.dumps([asdict(h) for h in hits], indent=2))
+            elif not hits:
+                print("No matches found.")
+            else:
+                for h in hits:
+                    br = f" [{h.branch}]" if h.branch else ""
+                    print(f"[{h.source}] session={h.session_id}{br}: {h.snippet}")
             return 0
     except (FileNotFoundError, ValueError, sqlite3.Error) as exc:
         print(f"error: {exc}", file=sys.stderr)
